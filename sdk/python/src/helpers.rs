@@ -1745,7 +1745,7 @@ fn apply_patch(
 // Functions: Network
 //--------------------------------------------------------------------------------------------------
 
-fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolicy>> {
+pub(crate) fn parse_network_policy(net: &Bound<'_, PyDict>) -> PyResult<Option<NetworkPolicy>> {
     // Parse bulk deny-Domain rules up-front so PyValueError propagates
     // cleanly rather than being swallowed inside the builder closure.
     let mut bulk_deny_rules: Vec<microsandbox_network::policy::Rule> = Vec::new();
@@ -2533,7 +2533,10 @@ fn parse_proxy_credentials(proxy: &Bound<'_, PyDict>) -> PyResult<Option<(String
 /// Requiring the declared class before calling `_to_dict` is the boundary
 /// that keeps raw dictionaries, duck-typed objects, and unrelated enum
 /// classes from bypassing the Python SDK's validation.
-fn config_dict<'py>(obj: &Bound<'py, PyAny>, type_name: &str) -> PyResult<Bound<'py, PyDict>> {
+pub(crate) fn config_dict<'py>(
+    obj: &Bound<'py, PyAny>,
+    type_name: &str,
+) -> PyResult<Bound<'py, PyDict>> {
     if !is_exact_sdk_type(obj, type_name)? {
         return Err(pyo3::exceptions::PyTypeError::new_err(format!(
             "expected {type_name}, got {}",
@@ -2841,7 +2844,7 @@ fn extract_memory_mib(kwargs: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<
         .transpose()
 }
 
-fn extract_opt<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
+pub(crate) fn extract_opt<'py, T: for<'a> FromPyObject<'a, 'py, Error = PyErr>>(
     dict: &Bound<'py, PyDict>,
     key: &str,
 ) -> PyResult<Option<T>> {
@@ -2907,6 +2910,7 @@ resource_builder!(microsandbox::sandbox::ForkManyBuilder);
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use crate::modify::parse_network_modification;
     use std::ffi::CString;
 
     use super::*;
@@ -2986,6 +2990,47 @@ pub(crate) mod tests {
             .unwrap()
             .extract()
             .unwrap()
+    }
+
+    #[test]
+    fn network_modification_parses_public_rule_objects_and_rejects_other_configs() {
+        let _lock = PYTHON_TYPES_LOCK.lock().unwrap();
+        Python::initialize();
+        Python::attach(|py| {
+            let _ = volumes(py).unwrap();
+            let globals = PyDict::new(py);
+            py.run(&CString::new("from microsandbox.types import NetworkModification, NetworkPolicy, Rule, Action, DnsModification\npatch = NetworkModification(rules_add=(Rule.allow(destination='dependency.example', port='443'),), default_ingress=Action.DENY, dns=DnsModification(query_timeout_ms=7000), max_tcp_connections=None)\n").unwrap(), Some(&globals), None).unwrap();
+            let patch =
+                parse_network_modification(&globals.get_item("patch").unwrap().unwrap()).unwrap();
+            assert_eq!(patch.max_tcp_connections, Some(None));
+            assert_eq!(patch.dns.as_ref().unwrap().query_timeout_ms, Some(7000));
+            assert!(patch.dns.as_ref().unwrap().nameservers.is_none());
+            assert!(patch.max_udp_connections.is_none());
+            assert_eq!(patch.rules_add.len(), 1);
+            assert_eq!(patch.rules_add[0].ports[0].start, 443);
+            assert_eq!(
+                patch.default_ingress,
+                Some(microsandbox::sandbox::NetworkAccessAction::Deny)
+            );
+            py.run(
+                &CString::new("patch = NetworkModification(rules_replace=())").unwrap(),
+                Some(&globals),
+                None,
+            )
+            .unwrap();
+            let clear =
+                parse_network_modification(&globals.get_item("patch").unwrap().unwrap()).unwrap();
+            assert_eq!(clear.rules_replace, Some(vec![]));
+            assert!(clear.default_egress.is_none());
+            assert!(clear.default_ingress.is_none());
+            let wrong = PyModule::import(py, "microsandbox.types")
+                .unwrap()
+                .getattr("NetworkPolicy")
+                .unwrap()
+                .call0()
+                .unwrap();
+            assert!(parse_network_modification(&wrong).is_err());
+        });
     }
 
     #[test]

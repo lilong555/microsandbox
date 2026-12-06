@@ -580,6 +580,79 @@ func TestModifyPortWireDefaultsAndExplicitRemoval(t *testing.T) {
 	}
 }
 
+func TestModifyNetworkReplacementCannotSilentlyChangeOtherSettings(t *testing.T) {
+	for _, policy := range []*NetworkConfig{
+		{},
+		{DenyDomains: []string{}, DenyDomainSuffixes: []string{}, NAT64Prefixes: []string{},
+			PortBindings: []PortBinding{}, Ports: map[uint16]uint16{}},
+	} {
+		out := marshalModifyRequest(t, ModifyOptions{Network: &NetworkModification{Replace: policy}})
+		network := out["network"].(map[string]any)
+		replacement := network["replace"].(map[string]any)
+		if replacement["default_egress"] != "deny" || replacement["default_ingress"] != "allow" {
+			t.Fatalf("replacement must use the same defaults as creation: %v", replacement)
+		}
+	}
+	_, err := buildModifyRequestJSON(ModifyOptions{Network: &NetworkModification{
+		Replace: &NetworkConfig{DisableStrict: true},
+	}})
+	if err == nil {
+		t.Fatal("non-policy settings must not be silently ignored by a policy replacement")
+	}
+}
+
+func TestModifyRuleReplacementPreservesEmptyAndOmitted(t *testing.T) {
+	for _, rules := range [][]PolicyRule{nil, {}} {
+		out := marshalModifyRequest(t, ModifyOptions{Network: &NetworkModification{RulesReplace: rules}})
+		network := out["network"].(map[string]any)
+		value, present := network["rules_replace"]
+		if present != (rules != nil) {
+			t.Fatalf("rules_replace presence = %v for %v", present, rules)
+		}
+		if present && len(value.([]any)) != 0 {
+			t.Fatalf("expected explicit empty rules, got %v", value)
+		}
+		for _, key := range []string{"replace", "default_egress", "default_ingress"} {
+			if _, present := network[key]; present {
+				t.Fatalf("unexpected %s", key)
+			}
+		}
+	}
+}
+
+func TestModifyNetworkSettingsPreserveClearsAndEmptyLists(t *testing.T) {
+	timeout := uint64(7000)
+	disabled := false
+	action := ViolationActionDefault
+	out := marshalModifyRequest(t, ModifyOptions{Network: &NetworkModification{
+		Enabled:                &disabled,
+		SecretViolationAction:  &action,
+		DNS:                    &DNSModification{QueryTimeoutMs: &timeout},
+		PortsReplace:           []PortBinding{},
+		ClearMaxTCPConnections: true,
+	}})
+	network := out["network"].(map[string]any)
+	if network["secret_violation_action"] != "block-and-log" {
+		t.Fatalf("default action was not resolved: %v", network)
+	}
+	if network["enabled"] != false {
+		t.Fatalf("false was lost: %v", network)
+	}
+	if value, exists := network["max_tcp_connections"]; !exists || value != nil {
+		t.Fatalf("clear was lost: %v", network)
+	}
+	if _, exists := network["max_udp_connections"]; exists {
+		t.Fatalf("omission was lost: %v", network)
+	}
+	if ports, ok := network["ports_replace"].([]any); !ok || len(ports) != 0 {
+		t.Fatalf("empty replacement was lost: %v", network)
+	}
+	dns := network["dns"].(map[string]any)
+	if len(dns) != 1 || dns["query_timeout_ms"] != float64(7000) {
+		t.Fatalf("nested omission was lost: %v", dns)
+	}
+}
+
 func secretWire(t *testing.T, spec SecretModifySpec) map[string]any {
 	t.Helper()
 	out := marshalModifyRequest(t, ModifyOptions{

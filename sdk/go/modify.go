@@ -75,6 +75,9 @@ const (
 // ModifyOptions describes a requested sandbox modification. Zero-valued
 // fields are left unchanged (0 is not a valid CPU, memory, or disk size).
 type ModifyOptions struct {
+	// Network updates the sandbox's networking settings. The plan reports which changes apply live.
+	Network *NetworkModification
+
 	// CPUs sets the desired effective vCPU count.
 	CPUs uint8
 
@@ -307,6 +310,11 @@ func (s *Sandbox) WaitUntilResizedWithTimeout(ctx context.Context, timeout time.
 // requireModifyCapabilities rejects options that an older native library
 // would accept but not apply.
 func requireModifyCapabilities(opts ModifyOptions) error {
+	if opts.Network != nil {
+		if err := ffi.RequireNetworkModification(); err != nil {
+			return err
+		}
+	}
 	if len(opts.Ports) > 0 || len(opts.PortsRemove) > 0 {
 		if err := ffi.RequirePortModification(); err != nil {
 			return err
@@ -427,15 +435,20 @@ type modifySecretSource struct {
 }
 
 type modifyRequest struct {
-	Patch  modifyPatch `json:"patch"`
-	Policy string      `json:"policy,omitempty"`
-	DryRun bool        `json:"dry_run,omitempty"`
+	Network *modifyNetwork `json:"network,omitempty"`
+	Patch   modifyPatch    `json:"patch"`
+	Policy  string         `json:"policy,omitempty"`
+	DryRun  bool           `json:"dry_run,omitempty"`
 }
 
 // buildModifyRequestJSON serializes ModifyOptions into the FFI wire shape.
 // Map entries are emitted in sorted key order so identical options always
 // produce identical requests (and plan ordering).
 func buildModifyRequestJSON(opts ModifyOptions) (string, error) {
+	network, err := buildModifyNetwork(opts.Network)
+	if err != nil {
+		return "", err
+	}
 	patch := modifyPatch{
 		EnvRemove:     opts.EnvRemove,
 		LabelsRemove:  opts.LabelsRemove,
@@ -488,9 +501,10 @@ func buildModifyRequestJSON(opts ModifyOptions) (string, error) {
 	}
 
 	raw, err := json.Marshal(modifyRequest{
-		Patch:  patch,
-		Policy: string(opts.Policy),
-		DryRun: opts.DryRun,
+		Network: network,
+		Patch:   patch,
+		Policy:  string(opts.Policy),
+		DryRun:  opts.DryRun,
 	})
 	if err != nil {
 		return "", fmt.Errorf("marshal modify request: %w", err)

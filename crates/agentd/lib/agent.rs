@@ -2705,6 +2705,47 @@ async fn handle_message_with_charge(
             })?;
         }
 
+        MessageType::TlsTrustUpdate => {
+            if msg.id != microsandbox_protocol::core::WORKLOAD_CONTROL_ID {
+                return encode_core_error(
+                    msg.id,
+                    CoreErrorKind::CapabilityUnavailable,
+                    "guest trust updates require the private runtime channel".into(),
+                    Some(msg.t.as_str().into()),
+                    out_buf,
+                );
+            }
+            let Some(request) = decode_payload_or_core_error::<
+                microsandbox_protocol::core::TlsTrustUpdate,
+            >(&msg, out_buf)?
+            else {
+                return Ok(());
+            };
+            let result = tokio::task::spawn_blocking(move || crate::tls::update_trust(&request))
+                .await
+                .map_err(|error| {
+                    AgentdError::ExecSession(format!("guest trust worker: {error}"))
+                })?;
+            let reply = match result {
+                Ok(()) => Message::with_payload(MessageType::TlsTrustUpdated, msg.id, &Pong {}),
+                Err(error) => Message::with_payload(
+                    MessageType::CoreError,
+                    msg.id,
+                    &microsandbox_protocol::core::TlsTrustError {
+                        rollback_failed: matches!(&error, AgentdError::Init(_)),
+                        error: CoreError {
+                            kind: CoreErrorKind::CapabilityUnavailable,
+                            message: error.to_string(),
+                            offending_type: Some(msg.t.as_str().into()),
+                            init_failure: None,
+                            workload_failure: None,
+                        },
+                    },
+                ),
+            }?;
+            codec::encode_to_buf(&reply, out_buf)?;
+        }
+
         MessageType::RootDiskPrepare | MessageType::RootDiskGrow => {
             let Some(request) = decode_payload_or_core_error::<
                 microsandbox_protocol::core::RootDiskGrow,

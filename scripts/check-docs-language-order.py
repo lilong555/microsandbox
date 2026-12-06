@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that generic documentation presents TypeScript before Rust."""
+"""Check that documentation puts CLI tabs last and TypeScript before Rust."""
 
 import json
 import re
@@ -33,20 +33,32 @@ def language(lexer: str, label: Optional[str]) -> Optional[str]:
 
 
 def check_code_groups() -> Tuple[List[str], int]:
-    """Find generic code groups that put Rust before TypeScript."""
+    """Check CLI tab placement and generic SDK language order."""
 
     failures = []
     checked = 0
     for path in sorted(DOCS.rglob("*.mdx")):
         relative = path.relative_to(DOCS)
-        if any(
+        check_sdk_order = not any(
             relative.parts[: len(prefix.parts)] == prefix.parts
             for prefix in EXCLUDED_PREFIXES
-        ):
-            continue
+        )
 
         text = path.read_text()
         for group in CODE_GROUP.finditer(text):
+            fences = list(CODE_FENCE.finditer(group.group(1)))
+            line = text.count("\n", 0, group.start()) + 1
+            seen_cli = False
+            for fence in fences:
+                if (fence.group(2) or "").strip() == "CLI":
+                    seen_cli = True
+                elif seen_cli:
+                    failures.append(f"{relative}:{line}: place CLI tabs last")
+                    break
+
+            if not check_sdk_order:
+                continue
+
             languages = [
                 detected
                 for fence in CODE_FENCE.finditer(group.group(1))
@@ -76,7 +88,7 @@ def check_navigation() -> List[str]:
 
 
 def main() -> int:
-    """Run all TypeScript-first documentation checks."""
+    """Run documentation tab-order and SDK navigation checks."""
 
     failures, checked = check_code_groups()
     failures.extend(check_navigation())
