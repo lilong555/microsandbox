@@ -1,0 +1,63 @@
+name: Live secret rotation on reused and fresh TLS connections
+on:
+  push:
+    branches: [validation/rotate-2367-1216]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  RUSTUP_TOOLCHAIN: '1.96.1'
+jobs:
+  validate:
+    if: github.repository == 'lilong555/microsandbox'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [help, tls]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Verify the source and tools
+        run: |
+          test "$(git rev-parse HEAD^)" = '8d0b60a3e52d86ef8992f57c6aef0bc872c03385'
+          git diff --name-status HEAD^ HEAD
+          git diff --check HEAD^^ HEAD^
+          git diff HEAD^^ HEAD^
+          sudo apt-get update -qq
+          sudo apt-get install -y libcap-ng-dev protobuf-compiler libdbus-1-dev
+          rustup toolchain install 1.96.1 --profile minimal --component rustfmt
+      - name: Build msb and check the help displayed by modify
+        if: matrix.test == 'help'
+        run: |
+          python3 scripts/check-docs-language-order.py
+          cargo fmt --all -- --check
+          cargo build --locked --no-default-features --features net,ssh,keyring -p microsandbox-cli --bin msb
+          target/debug/msb modify --help > /tmp/help.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          text = Path('/tmp/help.txt').read_text()
+          secret = text.split('--secret <', 1)[1].split('--secret-rm', 1)[0]
+          print(secret)
+          assert 'open connections keep the old value after live rotation.' in ' '.join(secret.split())
+          assert 'Reconnect to the affected host to use the new value.' in ' '.join(secret.split())
+          PY
+      - name: Replay local HTTP requests over TLS across rotation
+        if: matrix.test == 'tls'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('crates/network/lib/engine/tls/proxy.rs')
+          source = path.read_text()
+          anchor = '    #[tokio::test]\n    async fn strict_intercept_uses_the_winning_allow_rule()'
+          assert source.count(anchor) == 1
+          path.write_text(source.replace(anchor, Path('.github/validation/rotation.rs').read_text() + '\n' + anchor))
+          PY
+          git diff --stat
+          cargo test --locked -p microsandbox-network --lib -- live_rotation_keep_alive rotate_swaps_value_for_future_loads --nocapture
